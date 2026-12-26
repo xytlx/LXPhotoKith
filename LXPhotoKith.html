@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!--
+MIT License
+
+Copyright (c) 2026 xytlx
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; img-src data: blob:; script-src 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LXPhotoKith</title>
+<script id="engine">
+'use strict';
+const photoPattern=/\.(jpe?g|jpe|jfif|png|webp|gif|bmp|heif|heic|avif|tiff?|dng|cr[23]|nef|nrw|arw|raf|rw2|orf|pef|srw|raw|rwl|3fr|iiq|x3f)$/i;
+const parentOf=p=>p.slice(0,p.lastIndexOf('/'));
+const leaf=p=>p.slice(p.lastIndexOf('/')+1);
+const stem=p=>p.replace(/\.[^./]+$/,'');
+function append(map,key,value){
+  if(!map.has(key)) map.set(key,[]);
+  map.get(key).push(value);
+}
+function indexFiles(entries){
+  const neighbors=new Map();
+  entries.forEach(({path},i)=>{
+    if(!photoPattern.test(path) && leaf(path).includes('.'))
+      append(neighbors,stem(path).toLowerCase(),i);
+  });
+  let count=0;
+  return entries.map(({path,file},id)=>{
+    const dir=parentOf(path), name=leaf(path), photo=photoPattern.test(path);
+    const links=photo ? [stem(path),path].flatMap(k=>
+      (neighbors.get(k.toLowerCase())||[]).filter(i=>parentOf(entries[i].path)===dir)) : [];
+    count+=links.length;
+    if(count>50000) throw Error('limit');
+    return {id,path,dir,name,photo,size:file.size,links};
+  });
+}
+function effect(index,group,kept){
+  const lost=new Set(), links=new Set();
+  if(group.includes(kept)) for(const i of group){
+    if(i===kept)continue;
+    if(index[i].dir!==index[kept].dir) lost.add(index[i].dir);
+    for(const n of index[i].links) links.add(n);
+  }
+  return {lost:[...lost],links:[...links]};
+}
+function protect(value){
+  const s=String(value);
+  return '"' + (/^(?:[\t\n\r]|[\s\u0000-\u001f]*[=+\-@＝＋－＠])/.test(s)?"'":'') + s.replaceAll('"','""') + '"';
+}
+// Only JPEG and PNG with bounded dimensions are eligible for a thumbnail.
+function previewSize(h){
+  const ok=(w,h)=>w>0 && h>0 && w<=12000 && h<=12000 && w*h<=18000000?[w,h]:null;
+  if(h.length>=24 && [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82].every((x,i)=>x===h[i])){
+    const view=new DataView(h.buffer,h.byteOffset,h.byteLength);
+    return ok(view.getUint32(16),view.getUint32(20));
+  }
+  if(h[0]===255 && h[1]===216){
+    let i=2;
+    while(i+9<h.length && h[i]===255){
+      const marker=h[i+1], len=h[i+2]*256+h[i+3];
+      if(len<2 || marker===218 || marker===217) break;
+      if([192,193,194].includes(marker))return ok(h[i+7]*256+h[i+8],h[i+5]*256+h[i+6]);
+      i+=len+2;
+    }
+  }
+  return null;
+}
+async function scan(entries, progress=()=>{}){
+  const sizes=new Map(), errors=[], groups=[], failed=new Set();
+  let total=0, done=0, last=0;
+  function reject(id,code){
+    if(!failed.has(id)) errors.push({id,code});
+    failed.add(id);
+  }
+  entries.forEach(({path,file},id)=>{
+    if(!photoPattern.test(path))return;
+    if(!file.size) return reject(id,'zero');
+    append(sizes,file.size,id);
+  });
+  for(const ids of sizes.values()) if(ids.length>1) total+=ids.length;
+  function tick(){
+    if(Date.now()-last>90){
+      progress({done,total});
+      last=Date.now();
+    }
+  }
+  async function chunk(id,a,b){
+    tick();
+    try{
+      const bytes=new Uint8Array(await entries[id].file.slice(a,b).arrayBuffer());
+      if(bytes.length!==b-a) throw Error();
+      return bytes;
+    }catch{reject(id,'unreadable');return null}
+  }
+  // A small sample partitions common file sizes. It can only rule a pair out.
+  async function sample(id,size){
+    let h=17;
+    for(const at of size<=8192?[0]:[0,Math.floor((size-4096)/2),size-4096]){
+      const bytes=await chunk(id,at,size<=8192?size:at+4096);
+      if(!bytes)return null;
+      for(const v of bytes)h=(Math.imul(31,h)+v)|0;
+    }
+    return h;
+  }
+  async function equal(a,b,size){
+    const step=1024*1024;
+    for(let start=0; start<size; start+=step){
+      const end=Math.min(start+step,size);
+      const x=await chunk(a,start,end), y=await chunk(b,start,end);
+      if(!x||!y)return false;
+      for(let i=0;i<x.length;i++)if(x[i]!==y[i])return false;
+    }
+    return true;
+  }
+  for(const [size,ids] of sizes){
+    if(ids.length<2)continue;
+    const buckets=new Map();
+    for(const i of ids){
+      const key=await sample(i,size);
+      if(key!==null)append(buckets,key,i);
+      else done++;
+    }
+    for(const bucket of buckets.values()){
+      const classes=[];
+      for(const id of bucket){
+        let matched=false;
+        for(const group of classes){
+          if(failed.has(id))break;
+          // A representative may disappear between reads. Retry with a
+          // previously verified member, excluding failed files from output.
+          while(group.length && !failed.has(id)){
+            if(await equal(group[0],id,size)){
+              group.push(id);
+              matched=true;
+              break;
+            }
+            if(!failed.has(group[0]))break;
+            group.shift();
+          }
+          if(matched)break;
+        }
+        if(!matched && !failed.has(id))classes.push([id]);
+        done++;
+      }
+      for(const g of classes)if(g.length>1)groups.push(g);
+    }
+  }
+  groups.sort((a,b)=>a[0]-b[0]);
+  return {groups,errors};
+}
+</script>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9IiMzMDQzMzIiLz4KICA8cGF0aCBkPSJNMTAgMjAgNDMgMTBsOSAzMS0zMyAxMFoiIGZpbGw9IiNiOWNmOTIiIHN0cm9rZT0iI2I5Y2Y5MiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPHJlY3QgeD0iMTciIHk9IjE4IiB3aWR0aD0iMzgiIGhlaWdodD0iMzUiIHJ4PSI0IiBmaWxsPSIjZmZmYWU4IiBzdHJva2U9IiMzMDQzMzIiIHN0cm9rZS13aWR0aD0iMi41Ii8+CiAgPGNpcmNsZSBjeD0iNDMiIGN5PSIyOCIgcj0iNSIgZmlsbD0iI2Q1NzUzNiIvPgogIDxwYXRoIGQ9Im0yMSA0MSAxMC0xMiA5IDExIDUtNSA2IDd2NEgyMVoiIGZpbGw9IiM0MTU5M2MiLz4KPC9zdmc+Cg==">
+<style>
+:root{--bg:#f2f3ed;--paper:#fffefa;--ink:#202e27;--muted:#586458;--line:#d9ddd2;--green:#385735;--wash:#ebf1df;--light:#dcecb0;--olive:#263329;--amber:#8c4d18;--gold:#fff1d9;--shadow:0 12px 28px -20px #2f3a2466,0 2px 5px #29351308;--sans:"Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;--mono:Consolas,"SFMono-Regular",monospace;font:15px/1.48 var(--sans);color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums;scrollbar-color:#85947e transparent;accent-color:var(--green)}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{border:1px solid transparent;background:none;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;font-size:14px;font-weight:600;padding:8px 13px;transition:background .15s,border-color .15s,transform .15s;line-height:1.35}
+button:hover:not(:disabled){background:#e9ede3}button:active:not(:disabled){transform:scale(.982)}button:disabled{opacity:.5;cursor:default}
+button.solid{background:var(--green);color:white;box-shadow:0 2px 3px #2a391420,inset 0 1px #ffffff24;padding-inline:18px}
+button.solid:hover:not(:disabled){background:#273f25}.outline{background:var(--paper);border-color:#c1c9bb;box-shadow:0 1px 2px #27391a0b}
+:focus-visible{outline:3px solid #ac571d;outline-offset:2px}.stage :focus-visible{outline-color:#ffd99d}
+::selection{color:var(--ink);background:#dce8b5}
+svg{width:18px;height:18px;flex:none;vertical-align:middle}small,.small{font-size:13px;color:var(--muted)}
+h1,h2,h3{font-weight:620;line-height:1.22}h1{font:normal clamp(32px,2.85vw,46px)/1.16 Georgia,serif;letter-spacing:-.035em}html[lang=zh-CN] h1{font:600 clamp(29px,2.4vw,40px)/1.35 var(--sans);letter-spacing:.035em}h2{font-size:20px;letter-spacing:-.02em}h3{font-size:15px}
+.flex,.between,.brand,.inline{display:flex;align-items:center;gap:10px}.between{justify-content:space-between}.wrap{flex-wrap:wrap}.inline{display:inline-flex;gap:6px}.push{margin-left:auto}.grow{flex:1;min-width:0}
+.width{width:min(94%,1536px);margin-inline:auto}
+header{background:#fcfcf7;border-bottom:1px solid var(--line)}header>.width{min-height:74px;padding-block:10px}
+.brand{gap:11px;font-size:22px;font-weight:660;letter-spacing:-.65px}.brand img{width:39px;height:39px}.privacy{margin-left:12px;padding:3px 0 3px 22px;border-left:1px solid #cdd2c5;font-size:13px;color:var(--muted)}
+.langs{border-radius:9px;padding:3px;background:#ebeee5;gap:2px}.langs button{min-height:34px;font-size:13px;padding:6px 12px}.langs [aria-pressed=true]{background:white;color:var(--green);box-shadow:0 1px 4px #20331b22}
+.intro{padding:clamp(18px,3vh,38px) 0 21px;gap:16px}.intro .flex{gap:14px}.demo{background:#f5e7c9;border:1px solid #e8d1a5;border-radius:6px;font-size:13px;font-weight:600;color:#7e4a17;padding:4px 10px}
+.sub{color:var(--muted);margin-top:8px;font-size:15px}.sub button{font-size:14px;min-height:30px;padding:1px 5px;color:var(--green);text-decoration:underline;text-underline-offset:4px}.intro .tools{gap:10px}.tools button{min-height:44px}
+.sheet{background:var(--paper);border:1px solid #d0d6c9;border-radius:17px;box-shadow:var(--shadow);overflow:hidden}
+#workspace{display:grid;grid-template-columns:minmax(244px,23fr) minmax(340px,45fr) minmax(345px,32fr);min-height:568px;height:clamp(568px,calc(100vh - 322px),860px)}
+#workspace>*{min-width:0;min-height:0}
+.pane{display:flex;flex-direction:column}
+.listTop{padding:21px 19px 9px}.count{font:600 14px var(--mono);color:var(--green);background:#edf1e6;padding:5px 9px;border-radius:6px}
+.filters{margin-top:17px;display:flex;align-items:center;gap:8px}select,input{background:#fffefa;border:1px solid #cbd1c5;border-radius:7px;min-height:39px;font-size:14px;padding:6px 9px;min-width:0}select{width:100%}
+.sq{padding:7px;width:40px;flex:none}.rows{overflow:auto;min-height:0;flex:1;padding:0 11px 8px;scrollbar-width:thin}
+.set{position:relative;text-align:left;display:flex;padding:8px 10px;gap:12px;justify-content:flex-start;width:100%;border-radius:9px;margin:3px 0;min-height:72px}
+.set[aria-current=true]{background:var(--wash);border-color:#b4c6a3}
+.set[aria-current=true]:before{content:"";height:40px;width:3px;background:var(--green);position:absolute;left:-1px;border-radius:0 4px 4px 0}
+.set .mini{width:64px;height:51px;background:#e2e6db;border-radius:5px;display:grid;place-items:center;overflow:hidden;flex:none;color:#687661}
+.mini>*{grid-area:1/1}.mini img{width:64px;height:51px;object-fit:cover}
+.set b{font-size:14px;display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.set small{display:flex;align-items:center;font-size:12.5px;gap:5px;margin-top:5px;font-weight:400}.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}.set small svg{width:14px;height:14px}
+.mark{width:18px;color:var(--green)}.page{border-top:1px solid var(--line);padding:6px 17px;font-size:13px;color:var(--muted)}.page button{min-height:32px}
+.stage{background:radial-gradient(ellipse at 48% 45%,#435039 0%,#2b392a 55%,#233027 100%);color:#f9f9ef;display:flex;flex-direction:column;padding:20px clamp(20px,2.3vw,40px);isolation:isolate;position:relative}
+.stage .nav{font:14px var(--mono);letter-spacing:.04em}.nav button{background:#ffffff0c;border:1px solid #ffffff35;color:#fff}
+.stage button:hover:not(:disabled){background:#ffffff1c}
+.mount{position:relative;flex:1;min-height:0;margin:24px 0 16px;display:grid;place-items:center;padding:14px}
+.mount:before,.mount:after{content:"";position:absolute;inset:0;background:linear-gradient(#bcc6ac,#bcc6ac) left top / 16px 1px,linear-gradient(#bcc6ac,#bcc6ac) left top / 1px 16px,linear-gradient(#bcc6ac,#bcc6ac) right bottom / 16px 1px,linear-gradient(#bcc6ac,#bcc6ac) right bottom / 1px 16px;background-repeat:no-repeat;opacity:.75;pointer-events:none}
+.mount:after{scale:-1 1}
+.mount img{position:absolute;max-width:calc(100% - 30px);max-height:calc(100% - 30px);width:auto;height:auto;object-fit:contain;box-shadow:0 14px 28px -8px #0b130bc9;outline:1px solid #ffffff33;outline-offset:-1px}
+.mount p{text-align:center;max-width:80%;color:#d9e0d3}
+.verified{display:flex;color:var(--light);gap:7px;font-weight:600;justify-content:center;align-items:center;margin:6px 0 20px;font-size:14px}
+.meta{border-top:1px solid #ffffff38;padding:18px 0 4px}.meta b{font-size:16px;overflow-wrap:anywhere;display:block;max-height:74px;overflow:auto}.meta small{display:block;margin-top:4px;color:#d3dbca;font:13px/1.5 var(--mono)}
+.review{padding:15px clamp(18px,1.65vw,28px) 12px;overflow:auto;scrollbar-width:thin}.review>.between{margin-bottom:1px;min-height:40px}.review .desc{font-size:14px;color:var(--muted)}
+.choices{margin:12px 0;display:grid;gap:8px}.choice{display:flex;align-items:flex-start;text-align:left;gap:12px;background:#fffefa;border-color:#d1d8cc;width:100%;padding:11px 13px;box-shadow:0 2px 2px #21301b04}
+.choice[aria-pressed=true]{border-color:#647f4b;background:#f1f5e8;box-shadow:inset 0 0 0 1px #647f4b}
+.ring{width:18px;height:18px;flex:none;display:grid;place-items:center;margin-top:1px;border:1.5px solid #879381;border-radius:50%}
+[aria-pressed=true]>.ring{background:var(--green);border-color:var(--green);color:white}.ring svg{width:14px;height:14px}
+.choice b,.choice small{display:block;overflow-wrap:anywhere;white-space:pre-wrap}.choice b{font-size:15px;line-height:1.35}.choice small{font-weight:400;min-width:0}.choice .grow{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px}.choice b{flex-basis:100%}
+.tags{display:flex;flex-wrap:wrap;gap:5px;min-width:0}.tag{display:inline-flex;align-items:center;gap:4px;border-radius:4px;color:var(--amber);background:var(--gold);padding:3px 6px;font-size:12px;font-weight:550;min-width:0}
+.tag svg{width:14px;height:14px}.tag bdi{overflow-wrap:anywhere;white-space:pre-wrap}
+#impact{border-top:1px solid var(--line);padding-top:11px;font-size:14px;margin-top:0}#impact h3{margin-bottom:4px}#impact p{color:var(--muted);margin:4px 0}#impact .warn,.warn{color:var(--amber)}
+.paths{overflow-wrap:anywhere;white-space:pre-wrap;list-style:none;padding:0;margin:5px 0;font-size:14px}.paths li{display:flex;align-items:baseline;gap:7px;margin:5px 0}.paths svg{align-self:flex-start;width:16px;margin-top:1px;color:#75826e}
+.reviewFoot{padding-top:8px;gap:6px;margin-top:auto}.reviewFoot button{padding-inline:10px}.reviewFoot button:last-child{color:var(--green)}
+.bottom{padding:13px 21px;border-top:1px solid var(--line);background:#fafbf5;font-size:14px;color:var(--muted)}
+progress{width:122px;height:7px;appearance:none;border:0;background:#dfe5d8;border-radius:6px;overflow:hidden}progress::-webkit-progress-bar{background:#dfe5d8}progress::-webkit-progress-value{background:#5d7a4a;border-radius:6px}
+footer{padding:15px 0 20px;color:var(--muted);font-size:13px}footer button{color:var(--green);font-size:13px;min-height:34px}
+#empty{grid-column:1/-1;align-self:center;max-width:560px;justify-self:center;padding:32px;text-align:center}
+#empty button{margin:4px}#lossSummary{max-height:28vh;overflow:auto;padding:0;list-style:none}#lossSummary li{padding:8px 0;border-bottom:1px solid var(--line)}#lossSummary b{white-space:nowrap;color:var(--amber)}#empty>svg{width:58px;height:58px;margin-bottom:20px;color:var(--green)}#empty p{margin:12px 0 22px;color:var(--muted)}
+dialog{background:var(--paper);color:var(--ink);border:1px solid var(--line);padding:25px;border-radius:15px;width:min(540px,94vw);box-shadow:0 22px 80px #14231838;overflow-wrap:anywhere}
+dialog::backdrop{background:#1d271f80;backdrop-filter:blur(3px)}dialog p,dialog h3{margin:14px 0 6px}dialog p{color:var(--muted)}dialog .actions{margin-top:21px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+dialog.zoom{width:fit-content;max-width:94vw;background:var(--olive);color:white}dialog img{display:block;max-width:85vw;max-height:72vh;margin:15px auto 0}
+#notice:not(:empty){background:var(--gold);border:1px solid #e5c38b;color:#754516;padding:10px 16px;margin-bottom:14px;border-radius:8px;overflow-wrap:anywhere}
+#loading{padding:12px 18px;border-radius:8px;background:var(--wash);margin-bottom:14px}#loading:empty{display:none}
+[hidden]{display:none!important}
+@media(min-width:941px) and (max-height:800px){header>.width{min-height:58px;padding-block:6px}main .intro{padding:13px 0}.sub{margin-top:4px}h1{font-size:34px}.bottom{padding-block:10px}.review{padding-top:11px}.paths li{margin:3px 0}}
+@media(max-width:1120px){
+.width{width:96%}.set{gap:8px;padding-inline:7px}.set .mini,.mini img{width:50px;height:44px}
+#workspace{grid-template-columns:224px minmax(285px,1fr) minmax(315px,35%)}.stage{padding-inline:18px}.review{padding-inline:16px}.intro{padding-block:20px}.intro .sub{max-width:48vw}.listTop{padding-inline:15px}
+}
+@media(max-width:940px){
+#workspace{height:auto;grid-template-columns:minmax(0,1fr) minmax(300px,45%)}.queue{grid-column:1/-1;max-height:245px}.listTop{display:flex;align-items:center;justify-content:space-between;gap:15px;padding-block:12px}.filters{margin-top:0}.rows{display:flex;gap:8px;min-height:96px}.set{flex:0 0 212px}#workspace .stage{min-height:480px}.privacy{display:none}.intro .sub{max-width:none}.intro,.bottom{align-items:flex-start;flex-wrap:wrap}.choice{padding:11px}.page{padding-block:3px}}
+@media(max-width:700px){
+#workspace{display:flex;flex-direction:column}#workspace .stage{min-height:470px}.width{width:94%}header .width,.listTop{flex-wrap:wrap}.filters{flex:1;min-width:145px}.listTop{gap:8px}.brand{font-size:19px}.brand img{width:33px;height:33px}.sub{font-size:14px}.bottom{gap:14px}.langs button{padding-inline:8px}.tools{flex-wrap:wrap}.intro .tools button{padding-inline:10px}.review{padding:22px}.intro .flex{gap:9px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;transform:none!important}}
+</style>
+</head>
+<body>
+<header><div class="width between"><div class="flex"><div class="brand"><img id="brand" alt="" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9IiMzMDQzMzIiLz4KICA8cGF0aCBkPSJNMTAgMjAgNDMgMTBsOSAzMS0zMyAxMFoiIGZpbGw9IiNiOWNmOTIiIHN0cm9rZT0iI2I5Y2Y5MiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPHJlY3QgeD0iMTciIHk9IjE4IiB3aWR0aD0iMzgiIGhlaWdodD0iMzUiIHJ4PSI0IiBmaWxsPSIjZmZmYWU4IiBzdHJva2U9IiMzMDQzMzIiIHN0cm9rZS13aWR0aD0iMi41Ii8+CiAgPGNpcmNsZSBjeD0iNDMiIGN5PSIyOCIgcj0iNSIgZmlsbD0iI2Q1NzUzNiIvPgogIDxwYXRoIGQ9Im0yMSA0MSAxMC0xMiA5IDExIDUtNSA2IDd2NEgyMVoiIGZpbGw9IiM0MTU5M2MiLz4KPC9zdmc+Cg==">LXPhotoKith</div><span class="privacy inline" id="privacy"></span></div>
+<div class="flex wrap"><button id="help"></button><div class="langs flex"><button id="en" lang="en">English</button><button id="zh" lang="zh-CN">简体中文</button></div></div></div></header>
+<main class="width">
+<div class="intro between">
+<div><div class="flex wrap"><h1 id="title"></h1><span id="demo" class="demo"></span></div><div id="summary" class="sub"></div></div>
+<div class="tools flex"><button class="outline" id="export"></button><button class="solid" id="add"></button></div>
+</div>
+<input type="file" id="picker" webkitdirectory multiple hidden>
+<div id="notice" role="alert"></div>
+<div id="loading" class="between wrap" role="status"></div>
+<div class="sheet"><div id="workspace" aria-busy="true"></div><div id="bottom" class="bottom between wrap"></div></div>
+<footer class="between wrap"><span id="note"></span><div class="flex wrap"><button id="reset"></button><span>LXPhotoKith 0.1.0</span></div></footer>
+</main>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const icons={
+  lock:'M6 10h12v11H6z M8 10V7a4 4 0 1 1 8 0v3 M12 14v3',
+  folder:'M3 5h7l2 3h9v12H3Z',add:'M3 5h7l2 3h9v12H3Z M9 14h6m-3-3v6',
+  down:'M12 3v12m-5-5 5 5 5-5 M4 15v5h16v-5',
+  undo:'M9 5 3 11l6 6 M4 11h10q7 0 7 8',
+  prev:'m15 5-7 7 7 7',next:'m9 5 7 7-7 7',arrow:'M4 12h16m-6-6 6 6-6 6',
+  clip:'M9 14.5 16 7.5a2 2 0 0 1 3 3l-9 9a4 4 0 1 1-6-6l10-10a5 5 0 0 1 7 7l-10 10',
+  help:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M9 9a3 3 0 1 1 5 2.25q-2 1-2 3 M12 17h.1',
+  close:'m6 6 12 12 M18 6 6 18',tick:'M4 12l5 5L20 6',ok:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M7 12l3 3 7-7',
+  photo:'M3 4h18v16H3z M3 16l6-6 6 6 3-3 3 3 M15 8h1',
+  zoom:'M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5',search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M15 15l6 6',
+  layers:'m2 8 10-5 10 5-10 5z M2 12l10 5 10-5 M2 16l10 5 10-5',reset:'M4 5v6h6M4 11a8 8 0 1 1 2 7',
+  impact:'M5 4v16 M5 8h13m-4-4 4 4-4 4 M5 17h13m-4-4 4 4-4 4'
+};
+const icon=k=>'<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+icons[k]+'"/></svg>';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const bdi=s=>'<bdi>'+esc(s)+'</bdi>';
+const words={
+lossHeading:['Photos each folder would lose','各目录将失去的照片数'],lossCount:['{0} photos','{0} 张'],lossOne:['1 photo','1 张'],lossEmpty:['No folder would lose a photo under the current choices.','按当前选择，没有目录会失去照片。'],
+title:['Duplicate review','照片副本核对'],demo:['Sample library','示例图库'],privacy:['Offline · Read only','离线 · 只读'],help:['How it works','使用帮助'],
+start:['Add folder','添加文件夹'],export:['Export report','导出核对表'],source:['Folders','文件夹'],snapshot:['{0} photos in {1} folders','{1} 个文件夹中的 {0} 张照片'],summary:['{0} photo files · {1} possible attachments','照片文件 {0} 个 · 可能关联的附件 {1} 个'],
+try:['Try choosing a copy below, or add your own folders.','先在下方试选一份副本，或添加自己的文件夹。'],
+sets:['Duplicate sets','重复组'],filter:['Filter sets','筛选重复组'],all:['All sets','全部组'],pending:['Undecided','未选择'],done:['With a choice','已选择'],withLinks:['With attachments','有附件'],find:['Find by name or path','按文件名或路径查找'],clear:['Clear search','清除搜索'],noMatch:['No sets match this filter.','没有符合筛选条件的组。'],showAll:['Show all sets','显示全部组'],
+copies:['{0} copies','{0} 份副本'],amount:['{0} files','{0} 个文件'],set:['Set {0} of {1}','第 {0} 组，共 {1} 组'],prev:['Previous set','上一组'],next:['Next set','下一组'],previousPage:['Previous page','上一页'],nextPage:['Next page','下一页'],
+same:['Byte-for-byte match','已逐字节确认一致'],each:['{0} each','每份 {0}'],expand:['Enlarge preview','放大预览'],unavailable:['No preview for this file. The byte comparison still applies.','此文件无法预览，字节比对结果仍然有效。'],
+choose:['Which copy to keep?','想保留哪一份？'],simulate:['Select one to preview the impact.','选择一份，预览对各目录的影响。'],chosen:['Selected','已选'],keep:['Keep this copy','模拟保留此份'],other:['Other copy','其余副本'],notChosen:['Undecided','尚未选择'],
+effect:['Folder impact','目录影响'],explain:['Choose a copy to see which folders would lose this photo.','选定一份后，可查看哪些目录将失去这张照片。'],
+lost:['These folders would lose this photo','以下目录将失去这张照片'],noneLost:['This folder would still have the photo.','该目录仍会保有这张照片。'],orphan:['Check attachments beside other copies','请核对其余副本旁的附件'],links:['Possible attachments','可能关联的附件'],nextPending:['Next undecided','下一未选组'],undo:['Undo','撤销'],clearChoice:['Clear choice','取消选择'],more:['Show more','展开更多'],
+progress:['{0} of {1} sets reviewed','已选择 {0} / {1} 组'],readonly:['Simulation only. No files will be changed.','仅模拟保留，不会改动任何文件。'],reset:['Start over','重新开始'],remove:['Clear the current review?','清空本次核对？'],resetInfo:['This clears selections and returns to the sample. Export first if you need the report.','清空选择并返回示例。如需保存核对表，请先导出。'],cancel:['Cancel','取消'],close:['Close','关闭'],save:['Save CSV','保存 CSV'],scope:['All sets, including hidden and undecided ones, will be exported. The report includes relative paths and possible attachments. Check for private names before sharing.','将导出所有组，包括筛选隐藏和未选择的组。表中含相对路径与疑似附件，分享前请检查隐私。'],guard:['Text that could start a spreadsheet formula is prefixed with an apostrophe.','可能触发表格公式的文本会在开头加英文单引号。'],
+empty:['No exact duplicates found','没有发现字节完全相同的副本'],partial:['Some photos were skipped. No matches confirmed.','部分照片已跳过，尚未确认重复项。'],emptyNote:['Add another folder to compare archives. Different encodings or metadata can make similar photos different files.','可再添加一个文件夹进行对照。编码或元数据差异都会让相似照片的字节不同。'],noPhotos:['No supported photo files here','没有支持的照片文件'],emptyHelp:['Select another folder. Check the supported extensions in Help.','请选择其他文件夹。可在使用帮助中查看支持的扩展名。'],
+stop:['Stop comparison','停止比对'],working:['Comparing files · {0} of {1} candidates checked','正在比对文件 · 已核对 {0} / {1} 个候选文件'],reading:['Preparing local files…','正在准备本地文件…'],stopped:['Comparison stopped. Previous results are unchanged.','已停止比对，保留原有结果。'],failed:['Could not finish reading. Try a smaller local folder or reopen this file in Chrome or Edge.','未能完成读取。请尝试较小的本机文件夹，或使用 Chrome、Edge 重新打开。'],
+limit:['Too many files or possible attachments. Compare fewer folders at a time (up to 20,000 files and 50,000 links).','文件或关联过多。请分批比较，每次最多 20,000 个文件、50,000 条关联。'],repeated:['This folder name is already loaded. For roots with the same name, start over and select a common parent, or select distinct parent folders.','已载入同名根目录。如需核对同名目录，请重新开始后选择共同上级，或逐一选择名称不同的上级文件夹。'],badRoot:['No usable folder paths. Use Add folder to select one directory.','没有可用的文件夹路径。请用“添加文件夹”选择一个目录。'],reviewSkipped:['Skipped photos ({0})','已跳过的照片（{0}）'],skipped:['Skipped','已跳过'],zero:['Empty file','空文件'],unreadable:['Could not read','读取失败'],retry:['Check that these files are still on disk and accessible, then start over.','请确认文件仍在本机并可读取，然后重新开始。'],
+storage:['Preferences are unavailable. Language changes still work in this window.','无法保存偏好。本窗口仍可切换语言。'],changes:['Adding files updates the sets. Recheck any expanded set. Undo history will restart.','添加文件后将重新分组。成员有变动的组需重新选择，撤销历史将清空。'],
+how1:['Compare local folders','对照本机文件夹'],howA:['Add one folder at a time. The first replaces the sample. Include subfolders and attachments in the selection. If your browser asks to upload, it is granting this offline page local read access. No files are sent.','逐个添加文件夹。首次添加会替换示例。选择时请包含子目录和附件。浏览器提示“上传”时，是授予本离线页读取权限，不会发送文件。'],howB:['Select non-overlapping folders. Paths are relative. A parent and a child selected separately, links or hard links can refer to the same physical file.','请避免选择范围重叠的文件夹。这里使用相对路径。分别选入父子目录、链接或硬链接时，多条路径可能指向同一实体。'],
+how2:['Read the evidence','查看核对依据'],howC:['Only identical, non-empty bytes count. Names and size alone never prove a match. A changed export may look identical. Formats are selected by extension, without validating photo content.','只将非空、逐字节相同的文件列为副本。文件名或大小相同不能证明重复。重新编码的图像可能看起来一样。按扩展名筛选，不鉴定内容真伪。'],
+howD:['JPEG and PNG previews are limited to 18 megapixels and 24 MiB. Other formats can still be compared.','仅预览不超过 1,800 万像素和 24 MiB 的部分 JPEG、PNG。其他格式仍会比对字节。'],
+how3:['Simulate and export','模拟保留与导出'],howE:['A matching name (IMG.xmp or IMG.jpg.xmp beside IMG.jpg) suggests a possible attachment. These files may be shared or unrelated. Their contents are not compared. The folder preview assumes only the chosen copy remains.','同目录下的同名文件（如 IMG.jpg 旁的 IMG.xmp、IMG.jpg.xmp）只提示可能关联。附件可能共用或无关，不比较其内容。目录影响假设仅保留选中副本。'],
+howF:['Undo reverses choices. Export before closing. Reloading clears files and decisions. Only your language choice is saved locally.','可以撤销选择，关闭前请导出。重新加载会清除文件与选择，仅在本机记住语言。'],loaded:['Selected folders','已选文件夹'],report:['Review','核对'],path:['Relative path','相对路径'],size:['Bytes','字节'],status:['Simulated choice','模拟选择'],folderEffect:['Folder impact','目录影响'],wouldLose:['Would lose this photo','将失去此照片'],stillHas:['Would retain this photo','仍有此照片'],reportSet:['Set','组号'],sampleLabel:['Sample','示例'],localLabel:['Local files','本机文件'],ok:['Continue','继续'],badSave:['Export failed. Try fewer files or allow downloads in this browser.','导出失败。请减少文件数量或允许此浏览器下载。']
+};
+const localeKey='lxphotokith.lang';
+let lang='en', notification='', storageOK=true;
+try{if(localStorage.getItem(localeKey)==='zh-CN')lang='zh-CN'}catch{storageOK=false}
+const t=(k,...args)=>words[k][lang==='en'?0:1].replace(/\{(\d+)\}/g,(_,i)=>args[i]);
+const pad=n=>String(n).padStart(2,'0');
+function sizeText(n){
+  if(n<1024)return n+' B';
+  const unit=Math.min(3,Math.floor(Math.log(n)/Math.log(1024)));
+  return (n/1024**unit).toFixed(1)+' '+['B','KiB','MiB','GiB'][unit];
+}
+const btn=(id,key,symbol='',cls='',disabled=false,...args)=>'<button id="'+id+'" class="'+cls+'" '+(disabled?'disabled':'')+'>'+ (symbol?icon(symbol):'')+t(key,...args)+'</button>';
+const sq=(id,key,symbol,disabled=false)=>'<button class="sq" id="'+id+'" title="'+t(key)+'" aria-label="'+t(key)+'" '+(disabled?'disabled':'')+'>'+icon(symbol)+'</button>';
+const li=(values,symbol='folder')=>'<ul class="paths">'+values.map(v=>'<li>'+icon(symbol)+bdi(v)+'</li>').join('')+'</ul>';
+let state={demo:true,entries:[],index:[],groups:[],errors:[],kept:new Map(),roots:[],linked:0,photos:0};
+let current=0, page=0, filter='all', query='', searchOpen=false, historyStack=[], running=null, meter=null;
+const pageSize=25, dialog=$('#modal');
+const currentGroup=()=>state.groups[current];
+function groupKey(index,group){return JSON.stringify(group.map(i=>index[i].path).sort())}
+let preparing=false;
+function progress(){
+  $('#workspace').inert=!!running||preparing;
+  $('#workspace').setAttribute('aria-busy',!!running||preparing);
+  $('#bottom').inert=!!running||preparing;
+  $('#notice').textContent=notification?t(notification):(!storageOK?t('storage'):'');
+  for(const id of ['#add','#export','#reset']) $(id).disabled=!!running||preparing;
+  $('#export').disabled ||= !state.groups.length&&!state.errors.length;
+  if(running){
+    if(!$('#stop'))$('#loading').innerHTML='<span></span>'+btn('stop','stop','','outline');
+    $('#loading span').textContent=meter?.total?t('working',meter.done,meter.total):t('reading');
+    $('#stop').textContent=t('stop');
+  }else $('#loading').textContent=preparing?t('reading'):'';
+}
+function stop(msg){
+  if(running){running.terminate();running=null}
+  meter=null;preparing=false;
+  notification=msg;
+  progress();
+}
+function begin(entries,demo=false){
+  if(running)return;
+  const source=$('#engine').textContent+
+    '\nonmessage=async e=>{try{postMessage({result:await scan(e.data,p=>postMessage({p}))})}catch{postMessage({error:true})}}';
+  const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+  try{
+    const worker=new Worker(url);
+    running=worker;notification='';progress();
+    worker.onerror=()=>{if(worker===running)stop('failed')};
+    worker.onmessage=({data})=>{
+      if(worker!==running)return;
+      if(data.p){meter=data.p;progress();return}
+      if(!data.result){stop('failed');return}
+      try{
+        const {groups,errors}=data.result, index=indexFiles(entries);
+        const kept=new Map(), prev=new Map();
+        if(!demo&&!state.demo)for(const [k,id] of state.kept)prev.set(groupKey(state.index,state.groups[k]),id);
+        groups.forEach((g,k)=>{
+          const id=prev.get(groupKey(index,g));
+          if(g.includes(id))kept.set(k,id);
+        });
+        if(demo&&groups.length)kept.set(0,groups[0][0]);
+        state={demo,entries,index,groups,errors,kept,roots:[...new Set(entries.map(e=>e.path.split('/')[0]))],
+          photos:index.filter(r=>r.photo).length,linked:new Set(index.flatMap(r=>r.links)).size};
+        historyStack=demo&&groups.length?[[0,null]]:[];
+        current=page=0;visibleCopies=20; query='';filter='all';searchOpen=false;
+        stop('');clearPreviews();render();
+      }catch(e){stop(e.message==='limit'?'limit':'failed')}
+    };
+    worker.postMessage(entries);
+  }catch{stop('failed')}finally{URL.revokeObjectURL(url)}
+}
+function accept(files){
+  if(running||preparing)return;
+  const previous=state.demo?[]:state.entries;
+  if(files.length+previous.length>20000)return stop('limit');
+  const added=Array.from(files,file=>({path:file.webkitRelativePath,file}));
+  const roots=new Set(added.map(e=>e.path.split('/')[0]));
+  if(roots.size!==1||added.some(e=>!e.path.includes('/')||e.path.split('/').some(p=>!p||p==='.'||p==='..')))return stop('badRoot');
+  if(!state.demo&&state.roots.some(r=>r.toLowerCase()===[...roots][0].toLowerCase()))return stop('repeated');
+  begin([...previous,...added]);
+}
+$('#picker').onchange=e=>{
+  const list=e.target.files;
+  if(list.length)accept(list);
+  e.target.value='';
+};
+
+// Original synthetic landscapes double as real JPEG inputs to the scanner.
+function landscape(n){
+  const c=document.createElement('canvas'), w=c.width=960, h=c.height=720, g=c.getContext('2d');
+  let seed=81231+411*n;
+  const rand=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
+  const [top,low,glow,far,near,pine,mid]=[
+    ['#6c96a0','#ffcb90','#fff8cf','#b39179','#495b54','#192f2c','#d7a47b'],
+    ['#486781','#f4dbc6','#ffeaca','#9d98a3','#454761','#1e253a','#cd8d74'],
+    ['#b6533c','#ffc561','#fff3b6','#db8354','#984428','#461f1a','#bd572e'],
+    ['#397a86','#eef4dc','#f9ffe8','#7eaba3','#26625b','#132d31','#64a89a'],
+    ['#7f8d9f','#f7b5af','#fff9e8','#988594','#4b4049','#242530','#f19a8f'],
+    ['#556240','#fee798','#fff8d8','#b5a059','#4b542c','#202e21','#cf9135']
+  ][n];
+  const horizon=[457,480,408,395,502,456][n], sunX=[607,320,640,495,215,706][n], sunY=[253,237,174,188,248,178][n];
+  function gradient(y,y2,a,b){
+    const v=g.createLinearGradient(0,y,0,y2);v.addColorStop(0,a);v.addColorStop(1,b);return v;
+  }
+  function polygon(points,color){
+    g.fillStyle=color;g.beginPath();for(const p of points)g.lineTo(...p);g.closePath();g.fill();
+  }
+  g.fillStyle=gradient(0,horizon,top,low);g.fillRect(0,0,w,h);
+  const aureole=g.createRadialGradient(sunX,sunY,10,sunX,sunY,360);
+  aureole.addColorStop(0,glow);aureole.addColorStop(.36,low+'9f');aureole.addColorStop(1,low+'00');
+  g.fillStyle=aureole;g.fillRect(0,0,w,h);
+  for(let i=0;i<340;i++){
+    const y=rand()*305,x=rand()*w;
+    g.fillStyle=glow+'12';g.beginPath();g.ellipse(x,y,rand()*120,rand()*2.7,-.035,0,7);g.fill();
+  }
+  g.fillStyle=glow;g.beginPath();g.arc(sunX,sunY,n===2?79:40,0,Math.PI*2);g.fill();
+  function split(x,a,b,y,scale,arr){
+    if(b-x<=2){arr.push([x,a]);return}
+    const m=(a+y)/2+(rand()-.5)*scale;
+    split(x,a,(x+b)/2,m,scale*.59,arr);split((x+b)/2,m,b,y,scale*.59,arr);
+  }
+  for(let i=0;i<6;i++){
+    const ridge=[];
+    const base=horizon-(5-i)*36;
+    let y=base-100;
+    for(let x=0;x<w;x+=120){
+      const z=base-Math.pow(Math.abs((x+120-sunX)/680),1.1)*125-rand()*65+25;
+      split(x,y,x+120,z,42,ridge);y=z;
+    }
+    g.globalAlpha=i===0?.58:.84;
+    polygon([...ridge,[w,horizon+1],[0,horizon+1]],gradient(220,horizon,[far,far,mid,near,near,pine][i],i<4?low:near));
+    g.globalAlpha=1;
+    if(i===5)for(const [x,y] of ridge){
+      const len=rand()*14;
+      polygon([[x-2,y+2],[x,y-len],[x+2,y+2]],pine+'af');
+    }
+  }
+  const surface=g.getImageData(0,0,w,horizon), water=g.createImageData(w,h-horizon);
+  for(let y=0;y<h-horizon;y++){
+    const shift=rand()*y*.09;
+    for(let x=0;x<w;x++){
+      const srcY=Math.min(horizon-1,Math.floor(horizon-1-y*.93+(rand()-.5)*y*.047));
+      const k=4*(srcY*w+Math.max(0,Math.min(w-1,Math.floor(x+shift*Math.sin(y)+rand()*5))));
+      const j=4*(y*w+x);
+      for(let f=0;f<3;f++)water.data[j+f]=surface.data[k+f]*.9+6;
+      water.data[j+3]=255;
+    }
+  }
+  g.putImageData(water,0,horizon);
+  for(let i=0;i<2300;i++){
+    const y=horizon+rand()*300, x=rand()*w;
+    g.fillStyle=Math.abs(x-sunX)<rand()*90?glow+'99':(rand()<.6?pine+'24':glow+'3a');
+    g.fillRect(x,y,1+rand()*42,rand()*1.3);
+  }
+  function tree(x,y,l){
+    g.fillStyle=pine;g.fillRect(x-l/220,y-l,l/110,l);
+    for(let i=0;i<40;i++){
+      const s=l*(i+3)/47, b=y-l+s, dx=(rand()*.11+.09)*s;
+      polygon([[x,b-s*.29],[x-dx,b+rand()*6],[x,b-5],[x+dx*.83,b+rand()*6]],pine);
+    }
+  }
+  if(n!==2){
+    for(let side=0;side<2;side++){
+      g.save();if(side){g.translate(w,0);g.scale(-1,1)}
+      const span=side?216:365;
+      const coast=x=>horizon+16-(1-x/span)**2*46;
+      for(let x=0;x<span;x+=2)tree(x,coast(x),rand()*(1-x/span)*83+4);
+      polygon([[0,coast(0)-16],[span,horizon+14],[0,horizon+56]],pine);
+      for(let i=0;i<22;i++)tree(rand()*116,740-rand()*14,rand()*(side?276:377));
+      g.restore();
+    }
+  }
+  for(let i=0;i<6;i++){
+    const x=(sunX+356)%820+rand()*160,y=112+rand()*85,k=rand()*6+4;
+    g.beginPath();g.moveTo(x-k,y-2);g.quadraticCurveTo(x-3,y-2,x,y+3);g.quadraticCurveTo(x+3,y-2,x+k,y-3);
+    g.strokeStyle=pine;g.lineWidth=1.5;g.stroke();
+  }
+  const image=g.getImageData(0,0,w,h);
+  for(let i=0;i<image.data.length;i+=4){
+    const grain=(rand()-.5)*16;
+    for(let f=0;f<3;f++)image.data[i+f]+=grain;
+  }
+  g.putImageData(image,0,0);
+  return new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.9));
+}
+async function example(){
+  preparing=true;progress();
+  const items=[];
+  const names=['Lake_Mist','Blue_Ridge','Red_Dunes','Pine_Inlet','Dusk','Autumn'];
+  for(const [i,name] of names.entries()){
+    const file=await landscape(i);
+    const add=(path,file)=>items.push({path,file});
+    add('Archive/Trips/'+name+'.jpg',file);
+    add('Backup/Camera/DSC_0'+(428+i)+'.JPG',file);
+    if(i%2===0)add('Family/Album/'+name+'.jpg',file);
+    if(i!==1 && i!==4)add('Archive/Trips/'+name+'.xmp',new Blob(['example']));
+    if(i===0||i===4)add('Backup/Camera/DSC_0'+(428+i)+'.JPG.json',new Blob(['{}']));
+  }
+  preparing=false;begin(items,true);
+}
+// Decode one bounded file at a time. Cache only resized images.
+const cache=new Map(), queue=new Map();
+let generation=0, decoding=false;
+function discard(id){const v=cache.get(id);if(v)URL.revokeObjectURL(v.src);cache.delete(id)}
+function clearPreviews(){generation++;for(const id of cache.keys())discard(id);queue.clear()}
+async function pump(){
+  if(decoding)return;
+  decoding=true;
+  while(queue.size){
+    const [id,epoch]=queue.entries().next().value;queue.delete(id);
+    if(epoch!==generation)continue;
+    const {file}=state.entries[id];
+    let value=null;
+    try{
+      if(file.size<=24*1024*1024){
+        const head=new Uint8Array(await file.slice(0,262144).arrayBuffer());
+        if(previewSize(head)){
+          const bitmap=await createImageBitmap(file.slice(0,file.size,head[0]===255?'image/jpeg':'image/png'));
+          const w=bitmap.width,h=bitmap.height, k=Math.min(1,1200/w,1000/h);
+          const c=document.createElement('canvas');c.width=Math.max(1,w*k);c.height=Math.max(1,h*k);
+          c.getContext('2d').drawImage(bitmap,0,0,c.width,c.height);
+          bitmap.close();
+          const image=await new Promise(resolve=>c.toBlob(resolve,head[0]===255?'image/jpeg':'image/png',.9));
+          if(image&&epoch===generation)value={src:URL.createObjectURL(image),w,h};
+        }
+      }
+    }catch{}
+    if(epoch!==generation)continue;
+    cache.set(id,value);
+    while(cache.size>28)discard(cache.keys().next().value);
+    showImage(id);
+  }
+  decoding=false;
+}
+function showImage(id){
+  if(!cache.has(id)){queue.set(id,generation);pump();return}
+  const info=cache.get(id);
+  cache.delete(id);cache.set(id,info);
+  const slot=$('[data-img="'+id+'"]');
+  if(info&&slot)slot.innerHTML='<img src="'+info.src+'" alt="">';
+  if(currentGroup()?.[0]!==id||!$('#mount'))return;
+  $('#mount').innerHTML=info?'<img id="mainPhoto" alt="'+esc(state.index[state.kept.get(current)??id].name)+'" src="'+info.src+'">':'<p>'+t('unavailable')+'</p>';
+  $('#resolution').textContent=info?' · '+info.w+' × '+info.h:'';
+  $('#zoom').disabled=!info;
+}
+function filtered(){
+  const key=query.trim().toLowerCase();
+  const ids=[];
+  state.groups.forEach((g,i)=>{
+    if(filter==='pending'&&state.kept.has(i)||filter==='done'&&!state.kept.has(i)||
+       filter==='withLinks'&&!g.some(id=>state.index[id].links.length))return;
+    if(key&&!g.some(id=>[id,...state.index[id].links].some(j=>state.index[j].path.toLowerCase().includes(key))))return;
+    ids.push(i);
+  });
+  return ids;
+}
+const rememberedPositions=()=>['.rows','.review'].map(q=>[$(q)?.scrollTop||0,$(q)?.scrollLeft||0]);
+function render(preserve=false){
+  const pos=rememberedPositions();
+  const {groups,kept,index,demo,photos,linked,errors}=state;
+  document.documentElement.lang=lang; document.title='LXPhotoKith · '+t('title');
+  for(const k of ['title','demo'])$('#'+k).textContent=t(k);
+  $('#demo').hidden=!demo;
+  $('#en').setAttribute('aria-pressed',lang==='en');$('#zh').setAttribute('aria-pressed',lang==='zh-CN');
+  $('#privacy').innerHTML=icon('lock')+t('privacy');
+  for(const [id,key,symbol] of [['help','help','help'],['add','start','add'],['export','export','down'],['reset','reset','reset']])
+    $('#'+id).innerHTML=icon(symbol)+t(key);
+  $('#summary').innerHTML=demo?t('try'):t('summary',photos,linked)+' · <button id="roots">'+t('source')+' ('+state.roots.length+')</button>';
+  $('#note').textContent=demo?t('summary',photos,linked):t('changes');
+  $('#bottom').innerHTML='<div class="flex wrap"><progress aria-label="'+t('sets')+'" value="'+kept.size+'" max="'+Math.max(1,groups.length)+'"></progress>'+t('progress',kept.size,groups.length)+'</div>'+
+   (errors.length?btn('errors','reviewSkipped','help','warn',false,errors.length):'')+
+   '<span class="inline">'+icon('lock')+t('readonly')+'</span>';
+  progress();
+  if(!groups.length){
+    $('#workspace').innerHTML='<div id="empty">'+icon('photo')+'<h2>'+t(errors.length?'partial':photos?'empty':'noPhotos')+'</h2><p>'+t(errors.length?'retry':photos?'emptyNote':'emptyHelp')+'</p>'+
+    (errors.length?btn('skipped','reviewSkipped','help','outline',false,errors.length):'')+btn('addMore','start','add','solid')+'</div>';
+    return;
+  }
+  const ids=filtered();
+  if(ids.length&&!ids.includes(current))current=ids[0];
+  const at=ids.indexOf(current), numPages=Math.ceil(ids.length/pageSize);
+  page=Math.floor(Math.max(at,0)/pageSize);
+  const shown=ids.slice(page*pageSize,(page+1)*pageSize);
+  const options=['all','pending','done','withLinks'].map(k=>'<option value="'+k+'" '+(filter===k?'selected':'')+'>'+t(k)+'</option>').join('');
+  const list=shown.map(k=>{
+    const g=groups[k], first=index[g[0]], n=g.reduce((s,i)=>s+index[i].links.length,0);
+    return '<button class="set" data-set="'+k+'" aria-current="'+(k===current)+'"><span class="mini" data-img="'+g[0]+'">'+icon('photo')+'</span><span class="grow"><b title="'+esc(first.name)+'">'+bdi(first.name)+'</b><small>'+t('copies',g.length)+(n?' · '+icon('clip')+' '+n+'<span class="sr">'+t('links')+'</span>':'')+'</small></span><span class="mark">'+(kept.has(k)?icon('ok')+'<span class="sr">'+t('chosen')+'</span>':'')+'</span></button>';
+  }).join('');
+  const sidebar='<section class="queue pane"><div class="listTop"><div class="between"><h2>'+t('sets')+'</h2><span class="count">'+ids.length+'</span></div><div class="filters">'+
+    (searchOpen?'<input class="grow" id="search" type="search" placeholder="'+t('find')+'" aria-label="'+t('find')+'" value="'+esc(query)+'">'+sq('closeSearch','clear','close'):'<select id="filter" aria-label="'+t('filter')+'">'+options+'</select>'+sq('find','find','search'))+
+    '</div></div><div class="rows">'+list+'</div>'+(numPages>1?'<div class="between page">'+sq('pagePrev','previousPage','prev',!page)+(page+1)+' / '+numPages+sq('pageNext','nextPage','next',page+1===numPages)+'</div>':'')+'</section>';
+  const g=currentGroup(), first=index[g[0]], label=index[kept.get(current)??g[0]].name;
+  const stage='<section class="stage"><div class="nav between"><span>'+t('set',pad(current+1),pad(groups.length))+'</span><div class="flex">'+sq('prev','prev','prev',at<=0)+sq('next','next','next',at>=ids.length-1)+'</div></div>'+
+    '<div class="mount" id="mount"></div><div class="verified">'+icon('ok')+t('same')+'</div><div class="meta between"><div class="grow"><b>'+bdi(label)+'</b><small>'+t('each',sizeText(first.size))+'<span id="resolution"></span></small></div>'+sq('zoom','expand','zoom',true)+'</div></section>';
+  $('#workspace').innerHTML=sidebar+(ids.length?stage+inspector(g):'<div id="empty" style="grid-column:2/-1"><p>'+t('noMatch')+'</p>'+btn('showAll','showAll','reset','outline')+btn('undo','undo','undo','',!historyStack.length)+'</div>');
+  queue.clear();
+  if(ids.length){
+    showImage(first.id);
+    for(const k of shown)if(k!==current)showImage(groups[k][0]);
+  }
+  for(const [i,sel] of ['.rows','.review'].entries())if($(sel)&&(preserve||i===0)){
+    $(sel).scrollTop=pos[i][0];$(sel).scrollLeft=pos[i][1];
+  }
+  if(!preserve&&ids.length){
+    const item=$('.set[aria-current=true]'), rows=$('.rows'), a=item.getBoundingClientRect(),b=rows.getBoundingClientRect();
+    if(a.bottom>b.bottom||a.top<b.top)rows.scrollTop+=a.top-b.top;
+    if(a.right>b.right||a.left<b.left)rows.scrollLeft+=a.left-b.left;
+  }
+}
+let visibleCopies=20;
+function inspector(g){
+  const {index,kept,groups}=state, choice=kept.get(current), info=effect(index,g,choice);
+  const rows=g.slice(0,visibleCopies).map(id=>{
+    const r=index[id], yes=id===choice;
+    const tags=r.links.slice(0,6).map(i=>'<span class="tag">'+icon('clip')+bdi(index[i].name)+'</span>').join('');
+    return '<div><button class="choice" data-keep="'+id+'" aria-pressed="'+yes+'"><span class="ring">'+(yes?icon('tick'):'')+'</span><span class="grow"><b>'+bdi(r.dir)+'</b><small>'+bdi(r.name)+'</small>'+(tags?'<span class="tags">'+tags+'</span>':'')+'</span></button>'+
+      (r.links.length>6?'<button data-links="'+id+'">'+t('links')+' ('+r.links.length+')</button>':'')+'</div>';
+  }).join('');
+  let impact='<p>'+t('explain')+'</p>';
+  if(choice!=null){
+    impact=(info.lost.length?'<p>'+t('lost')+'</p>'+li(info.lost.slice(0,6)):'<p>'+t('noneLost')+'</p>')+
+     (info.links.length?'<p class="warn">'+t('orphan')+'</p>'+li(info.links.slice(0,4).map(i=>index[i].path),'clip'):'')+
+     (info.links.length>4||info.lost.length>6?btn('allImpact','more'):'');
+  }
+  return '<section class="review pane"><div class="between"><h2>'+t('choose')+'</h2>'+(choice!=null?sq('clearChoice','clearChoice','close'):'')+'</div><p class="desc">'+t('simulate')+'</p>'+
+   '<div class="choices">'+rows+(g.length>visibleCopies?btn('more','more','','outline'):'')+'</div><div id="impact" aria-live="polite"><h3 class="inline">'+icon('impact')+t('effect')+'</h3>'+impact+'</div>'+
+   '<div class="reviewFoot between">'+btn('undo','undo','undo','',!historyStack.length)+'<button class="outline" id="nextPending" '+(groups.every((_,k)=>kept.has(k)||k===current)?'disabled':'')+'>'+t('nextPending')+icon('arrow')+'</button></div></section>';
+}
+function choose(id){
+  const old=state.kept.get(current)??null;
+  historyStack.push([current,old]);
+  if(id===old||id===null)state.kept.delete(current);
+  else state.kept.set(current,id);
+  render(true);
+  ($('[data-keep="'+(id??old)+'"]')||$('[data-keep]')||$('#showAll'))?.focus({preventScroll:true});
+}
+function selectGroup(k,focus){
+  current=k;visibleCopies=20;render();
+  const control=$(focus);
+  (control&&!control.disabled?control:$('.set[aria-current=true]'))?.focus({preventScroll:true});
+}
+function unfilter(){query='';filter='all';searchOpen=false}
+function modal(title,body,actions='',zoom=false){
+  dialog.className=zoom?'zoom':'';
+  dialog.innerHTML='<div class="between"><h2 id="modalTitle">'+title+'</h2>'+sq('close','close','close')+'</div>'+body+(actions?'<div class="actions">'+btn('cancel','cancel')+actions+'</div>':'');
+  dialog.showModal();dialog.scrollTop=0;
+}
+function folderSummary(){
+  const counts=new Map();
+  for(const [k,keep] of state.kept){
+    for(const dir of effect(state.index,state.groups[k],keep).lost)counts.set(dir,(counts.get(dir)||0)+1);
+  }
+  const rows=[...counts].sort((a,b)=>b[1]-a[1]).map(([dir,count])=>
+    '<li class="between">'+bdi(dir)+'<b>'+t(count===1?'lossOne':'lossCount',count)+'</b></li>');
+  return counts.size?'<h3>'+t('lossHeading')+'</h3><ul id="lossSummary" tabindex="0">'+rows.join('')+'</ul>':'<p id="lossSummary">'+t('lossEmpty')+'</p>';
+}
+function exportRows(){
+  const {groups,index,kept,demo,errors}=state, rows=[];
+  const row=(...cols)=>rows.push(cols.map(protect).join(','));
+  row(...['report','reportSet','path','size','status','folderEffect','links'].map(k=>t(k)));
+  const source=t(demo?'sampleLabel':'localLabel');
+  groups.forEach((g,k)=>{
+    const keep=kept.get(k);
+    for(const id of g){
+      const r=index[id];
+      row(source,k+1,r.path,r.size,t(keep==null?'notChosen':id===keep?'keep':'other'),
+        t(keep==null?'notChosen':index[keep].dir===r.dir?'stillHas':'wouldLose'),
+        r.links.map(i=>index[i].path).join('\n'));
+    }
+  });
+  for(const {id,code} of errors)row(source,'',index[id].path,index[id].size,t('skipped'),t(code),'');
+  return '\ufeff'+rows.join('\r\n')+'\r\n';
+}
+function save(){
+  try{
+    const blob=new Blob([exportRows()],{type:'text/csv;charset=utf-8'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='LXPhotoKith-'+(state.demo?'sample-':'')+'review.csv';
+    document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    dialog.close();
+  }catch{dialog.close();stop('badSave')}
+}
+document.addEventListener('change',e=>{
+  if(e.target.id==='filter'){filter=e.target.value;render();$('#filter').focus()}
+});
+function updateSearch(input){
+  query=input.value;const point=input.selectionStart;
+  render();$('#search').focus({preventScroll:true});$('#search').setSelectionRange(point,point);
+}
+document.addEventListener('input',e=>{if(e.target.id==='search'&&!e.isComposing)updateSearch(e.target)});
+document.addEventListener('compositionend',e=>{if(e.target.id==='search')updateSearch(e.target)});
+document.addEventListener('click',e=>{
+  const control=e.target.closest('button');
+  if(!control||control.disabled)return;
+  const id=control.id, data=control.dataset;
+  if(id==='en'||id==='zh'){
+    lang=id==='zh'?'zh-CN':'en';
+    try{localStorage.setItem(localeKey,lang);storageOK=true}catch{storageOK=false}
+    render(true);return;
+  }
+  if(id==='close'||id==='cancel'){dialog.close();return}
+  if(id==='help'){
+    modal(t('help'),['how1','howA','howB','how2','howC','howD','how3','howE','howF'].map(k=>
+      /\d/.test(k)?'<h3>'+t(k)+'</h3>':'<p>'+t(k)+'</p>'+(k==='howD'?'<small>JPG, JPEG, JPE, JFIF, PNG, WEBP, GIF, BMP, HEIF, HEIC, AVIF, TIFF, TIF, DNG, CR2, CR3, NEF, NRW, ARW, RAF, RW2, ORF, PEF, SRW, RAW, RWL, 3FR, IIQ, X3F</small>':'')).join(''));return;
+  }
+  if(id==='stop'){stop('stopped');return}
+  if(running||preparing)return;
+  if(data.keep!==undefined){choose(Number(data.keep));return}
+  if(data.set!==undefined){selectGroup(Number(data.set),'.set[aria-current=true]');return}
+  if(data.links!==undefined){modal(t('links'),li(state.index[Number(data.links)].links.map(i=>state.index[i].path),'clip'));return}
+  switch(id){
+    case 'add':case 'addMore':$('#picker').click();break;
+    case 'roots':modal(t('loaded'),li(state.roots)+'<p>'+t('howB')+'</p>');break;
+    case 'errors':case 'skipped':modal(t('skipped'),'<p>'+t('retry')+'</p>'+li(state.errors.map(r=>state.index[r.id].path+' — '+t(r.code)),'photo'));break;
+    case 'find':searchOpen=true;render(true);$('#search').focus();break;
+    case 'closeSearch':case 'showAll':unfilter();render();$('#filter').focus();break;
+    case 'next':case 'prev':case 'pagePrev':case 'pageNext':{
+      const ids=filtered(), k=ids.indexOf(current);
+      selectGroup(ids[({next:k+1,prev:k-1,pagePrev:(page-1)*pageSize,pageNext:(page+1)*pageSize})[id]],'#'+id);break;
+    }
+    case 'more':visibleCopies+=40;render(true);$('#more')?.focus();break;
+    case 'allImpact':{
+      const info=effect(state.index,currentGroup(),state.kept.get(current));
+      modal(t('effect'),(info.lost.length?'<p>'+t('lost')+'</p>'+li(info.lost):'')+(info.links.length?'<p>'+t('orphan')+'</p>'+li(info.links.map(i=>state.index[i].path),'clip'):''));break;
+    }
+    case 'clearChoice':choose(null);break;
+    case 'undo':{
+      const [k,old]=historyStack.pop();
+      if(old==null)state.kept.delete(k);else state.kept.set(k,old);
+      unfilter();selectGroup(k,'#undo');break;
+    }
+    case 'nextPending':{
+      const n=state.groups.length;
+      for(let i=1;i<n;i++){
+        const k=(current+i)%n;
+        if(!state.kept.has(k)){unfilter();selectGroup(k,'[data-keep]');break}
+      }
+      break;
+    }
+    case 'zoom':modal(esc(state.index[state.kept.get(current)??currentGroup()[0]].name),$('#mount').innerHTML.replace('id="mainPhoto"',''),'',true);break;
+    case 'export':modal(t('export'),'<p>'+t('scope')+'</p><p>'+t('guard')+'</p><p>'+t('progress',state.kept.size,state.groups.length)+'</p>'+folderSummary(),btn('save','save','down','solid'));break;
+    case 'save':save();break;
+    case 'reset':modal(t('remove'),'<p>'+t('resetInfo')+'</p>',btn('restart','reset','reset','solid'));break;
+    case 'restart':dialog.close();example().catch(()=>stop('failed'));break;
+  }
+});
+render();
+example().catch(()=>stop('failed'));
+</script>
+</body>
+</html>

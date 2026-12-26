@@ -1,0 +1,124 @@
+'use strict';
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const {createHash}=require('node:crypto');
+const {pathToFileURL}=require('node:url');
+const target=path.resolve(process.argv[2]||path.join(__dirname,'..','LXPhotoKith.html'));
+const channel=process.argv[3]||'chrome';
+const out=path.resolve(process.argv[4]||require('node:os').tmpdir());
+const root=fs.mkdtempSync(path.join(out,'fixture-'));
+const input=[];
+function add(relative,data){
+  const dest=path.join(root,relative);
+  fs.mkdirSync(path.dirname(dest),{recursive:true});
+  fs.writeFileSync(dest,data,{flag:'wx'});
+  input.push(dest);
+}
+function sums(){return input.map(f=>createHash('sha256').update(fs.readFileSync(f)).digest('hex'))}
+(async()=>{
+  const browser=await chromium.launch({channel});
+  try{
+    const p=await browser.newPage({offline:true,viewport:{width:1366,height:768}});
+    p.setDefaultTimeout(20000);
+    const errors=[];
+    p.on('pageerror',e=>errors.push(e.message));
+    p.on('request',r=>{if(/^https?:/.test(r.url()))errors.push(r.url())});
+    const el=s=>p.locator(s), click=s=>el(s).click();
+    const shot=async name=>{if(process.argv[4])await p.screenshot({path:path.join(out,channel+'-'+name+'.png'),fullPage:true})};
+    const choose=async name=>{
+      const chooser=p.waitForEvent('filechooser');
+      await click('#add');
+      await (await chooser).setFiles(path.join(root,name));
+      await p.waitForFunction(()=>!running);
+    };
+    await p.goto(pathToFileURL(target).href);
+    await el('#mainPhoto').waitFor();
+    const jpg=await p.evaluate(()=>{
+      const c=document.createElement('canvas');c.width=540;c.height=400;
+      const g=c.getContext('2d');
+      g.drawImage(document.querySelector('#mainPhoto'),0,0,540,400);
+      const exportAt=q=>c.toDataURL('image/jpeg',q).split(',')[1];
+      const normal=exportAt(.91), recompressed=exportAt(.51);
+      g.fillStyle='#0ff';g.fillRect(0,0,200,150);
+      return [normal,recompressed,exportAt(.91)];
+    });
+    const [original,reencoded,modified]=jpg.map(s=>Buffer.from(s,'base64'));
+    assert.notDeepEqual(original,reencoded);assert.notDeepEqual(original,modified);
+    add('North/旅行/lake.jpg',original);
+    add('North/旅行/lake.XMP','synthetic');
+    add('North/旅行/empty.NEF','');
+    add('South/2020/renamed.JPG',original);
+    add('South/2020/renamed.JPG.json','{}');
+    add('South/2020/lake.jpg',modified);
+    add('South/2020/recompressed.jpg',reencoded);
+    add('West/lake-copy.jpg',original);
+    add('East/extra.png','not an image');
+    const long='很长的文件名'.repeat(15)+'& summer';
+    for(let i=0;i<27;i++){
+      add('Many/one/'+long+i+'.dng','unique-'+i);
+      add('Many/two/'+i+'.DNG','unique-'+i);
+    }
+    const before=sums();
+    await choose('North');
+    await el('#empty').waitFor();
+    assert.match(await el('#errors').innerText(),/Skipped photos \(1\)/);
+    assert.ok(!(await el('body').innerText()).includes('undefined'));
+    await shot('empty');await click('#errors');
+    assert.match(await el('#modal').innerText(),/empty.NEF/);
+    await p.keyboard.press('Escape');
+    await choose('South');await el('#mainPhoto').waitFor();
+    assert.equal(await el('[data-set]').count(),1);
+    assert.equal(await el('[data-keep]').count(),2);
+    assert.equal(await el('.tag').count(),2);
+    await el('[data-keep]').last().click();
+    assert.equal(await el('.meta b').innerText(),'renamed.JPG');
+    await shot('disk');
+    await choose('South');
+    assert.match(await el('#notice').innerText(),/already loaded/);
+    assert.equal(await el('[data-keep][aria-pressed=true]').count(),1);
+    await choose('East');
+    assert.equal(await el('[data-keep][aria-pressed=true]').count(),1);
+    await choose('West');assert.equal(await el('[data-keep][aria-pressed=true]').count(),0);
+    assert.equal(await el('[data-keep]').count(),3);
+    await choose('Many');
+    assert.equal(await el('[data-set]').count(),25);
+    await click('#pageNext');assert.equal(await el('[data-set]').count(),3);
+    await click('#zh');
+    assert.ok(await el('.review').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await click('#pagePrev');await el('#filter').selectOption('withLinks');
+    assert.equal(await el('[data-set]').count(),1);
+    await click('#find');await el('#search').fill('xmp');await click('#en');
+    assert.equal(await el('#search').inputValue(),'xmp');
+    await click('#closeSearch');
+    await click('#export');
+    const dl=p.waitForEvent('download');
+    await click('#save');
+    const csv=fs.readFileSync(await (await dl).path(),'utf8');
+    assert.ok(csv.startsWith('\ufeff"Review"')&&csv.includes('renamed.JPG.json')&&csv.includes('empty.NEF'));
+    assert.ok(!csv.includes('recompressed.jpg')&&!csv.includes('South/2020/lake.jpg'));
+    assert.equal(csv.trim().split('\r\n').length,59);
+    assert.deepEqual(sums(),before);
+    await p.evaluate(()=>{
+      const blob=new Blob([new Uint8Array(32*1024*1024)]);
+      begin(Array.from({length:12},(_,i)=>({path:'Synthetic/'+i+'.jpg',file:blob})));
+    });
+    await el('#stop').waitFor();await click('#zh');
+    await shot('working');await click('#stop');
+    assert.match(await el('#notice').innerText(),/已停止/);
+    assert.equal(await el('[data-set]').count(),25);
+    await p.evaluate(()=>accept({length:20001}));
+    await shot('limit');assert.match(await el('#notice').innerText(),/20,000/);
+    await click('#reset');await click('#cancel');
+    assert.equal(await el('[data-set]').count(),25);
+    await click('#reset');await click('#restart');await el('#demo').waitFor();
+    await el('#mainPhoto').waitFor();
+    await p.setViewportSize({width:720,height:450});
+    await p.evaluate(()=>{document.documentElement.style.fontSize='125%'});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await p.waitForFunction(()=>document.querySelectorAll('.mini img').length===6);await shot('narrow');
+    assert.deepEqual(errors,[]);
+    console.log(channel,browser.version(),'PASS local folder chooser, recompression, changed names, sidecars, skipped file, repeated root, pagination, long paths, search, export, cancellation, reset, 125% root type and narrow layout.',input.length,'input SHA-256 values unchanged.');
+  }finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});
