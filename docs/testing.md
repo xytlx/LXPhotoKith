@@ -30,7 +30,3 @@ For screenshots, pass an existing output directory as the last argument to a bro
 | macOS | No native test | Unverified |
 
 The release is a static, self-contained file. Local tests run against the installed browsers. There is no build step or hosted automation.
-
-## 中文复验说明
-
-普通用户只需打开 HTML。开发者可在解压后的源码目录中运行上面的命令。测试另需 Node.js、Playwright、Chrome 和 Edge。测试图像由程序绘制，无需提供私人照片。磁盘测试会在输出目录或系统临时目录留下独立的合成样本目录。上述 Windows 结果不代表 macOS 真机测试。缩放通过页面 CSS 和桌面窗口尺寸验证，未操作系统级显示设置。
