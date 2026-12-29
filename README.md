@@ -1,5 +1,8 @@
 # LXPhotoKith
 
+**0.1.1**  In the offline page, press **Alt + /** to find a button or field. Enter moves focus without activating it. Esc returns to your work. Keyboard focus is easier to see and the page respects reduced motion.
+
+
 Review exact photo copies across folders, see the possible sidecars beside each one, and simulate keeping a single path. Nothing is moved, written back or deleted.
 
 [**Download LXPhotoKith.html**](https://github.com/xytlx/LXPhotoKith/releases/latest/download/LXPhotoKith.html) · [All downloads](https://github.com/xytlx/LXPhotoKith/releases/latest) · [Chinese guide](README.zh-CN.md)

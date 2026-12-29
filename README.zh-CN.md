@@ -1,5 +1,8 @@
 # LXPhotoKith · 照片副本保留核对
 
+**0.1.1**  在离线网页按 **Alt + /**，输入按钮或输入框名称，按回车即可定位。不会自动执行操作。按 Esc 返回。 支持系统的减少动画设置。
+
+
 [下载独立程序](https://github.com/xytlx/LXPhotoKith/releases/latest/download/LXPhotoKith.html) · [English](README.md)
 
 下载 **[LXPhotoKith.html](LXPhotoKith.html)**，在 Windows 上双击，用 Edge 或 Chrome 打开。无需安装、联网、账号或服务器。首次打开为英文，右上角可切换简体中文。源代码压缩包供开发者使用，SHA256SUMS.txt 记录两个附件的校验值。
